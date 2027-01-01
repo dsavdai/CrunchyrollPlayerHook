@@ -131,4 +131,18 @@ class GestureLogicTest {
         assertEquals("+15s", GestureLogic.formatDeltaMs(15_000L))
         assertEquals("-1:05", GestureLogic.formatDeltaMs(-65_000L))
     }
+
+    @Test
+    fun doubleTapDetectionRespectsTimeoutAndSpatialSlop() {
+        val slop = 360f
+        // Quick second tap on left, center, or right within timeout & slop -> true
+        assertTrue(GestureLogic.isDoubleTap(200f, 500f, 1000L, 230f, 520f, 1180L, slop))
+        assertTrue(GestureLogic.isDoubleTap(2200f, 500f, 1000L, 2180f, 510f, 1260L, slop))
+        // Exceeds timeout (> 260ms) -> false
+        assertFalse(GestureLogic.isDoubleTap(200f, 500f, 1000L, 200f, 500f, 1261L, slop))
+        // Exceeds spatial slop -> false
+        assertFalse(GestureLogic.isDoubleTap(200f, 500f, 1000L, 800f, 500f, 1150L, slop))
+        // Negative elapsed time -> false
+        assertFalse(GestureLogic.isDoubleTap(200f, 500f, 1000L, 200f, 500f, 950L, slop))
+    }
 }

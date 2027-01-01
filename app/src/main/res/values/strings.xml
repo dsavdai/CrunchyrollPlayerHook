@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Crunchyroll Player Hook</string>
-    <string name="xposed_description">Crunchyroll 全界面及番剧详情/简介简体中文汉化 + 播放器增强：倍速选项（0.5x–2.0x）、长按当前倍速 2 倍并支持左右滑动调速、左右滑动调进度、左侧上下调亮度、右侧上下调音量。</string>
+    <string name="xposed_description">Crunchyroll 全界面及番剧详情/简介简体中文汉化 + 播放器增强：倍速选项（0.5x–2.0x）、长按当前倍速 2 倍并支持左右滑动调速、全局双击暂停/恢复、左右滑动调进度、左侧上下调亮度、右侧上下调音量。</string>
 </resources>

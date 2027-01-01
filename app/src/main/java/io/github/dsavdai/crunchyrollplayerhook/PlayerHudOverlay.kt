@@ -32,6 +32,8 @@ internal class PlayerHudOverlay(private val parent: ViewGroup) {
         VOLUME,
         VOLUME_MUTED,
         SPEED,
+        PLAY,
+        PAUSE,
     }
 
     private companion object {
@@ -113,6 +115,24 @@ internal class PlayerHudOverlay(private val parent: ViewGroup) {
             visibility = View.VISIBLE
             setProgress(fraction)
         }
+        showViewSmooth(centerCard)
+    }
+
+    fun showPlayPause(isPlaying: Boolean) {
+        ensureCenterCard()
+        hideSpeedPillImmediate()
+        mainHandler.removeCallbacks(hideCenterRunnable)
+
+        iconView?.apply {
+            visibility = View.VISIBLE
+            setKind(if (isPlaying) IconKind.PLAY else IconKind.PAUSE)
+        }
+        primaryText?.apply {
+            text = if (isPlaying) "继续播放" else "已暂停"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        }
+        secondaryText?.visibility = View.GONE
+        progressBar?.visibility = View.GONE
         showViewSmooth(centerCard)
     }
 
@@ -438,7 +458,26 @@ internal class PlayerHudOverlay(private val parent: ViewGroup) {
                 IconKind.VOLUME -> drawSpeaker(canvas, size, muted = false)
                 IconKind.VOLUME_MUTED -> drawSpeaker(canvas, size, muted = true)
                 IconKind.SPEED -> drawFastForward(canvas, size)
+                IconKind.PLAY -> drawPlay(canvas, size)
+                IconKind.PAUSE -> drawPause(canvas, size)
             }
+        }
+
+        private fun drawPlay(canvas: Canvas, size: Float) {
+            path.reset()
+            path.moveTo(size * 0.26f, size * 0.16f)
+            path.lineTo(size * 0.84f, size * 0.50f)
+            path.lineTo(size * 0.26f, size * 0.84f)
+            path.close()
+            canvas.drawPath(path, accentPaint)
+        }
+
+        private fun drawPause(canvas: Canvas, size: Float) {
+            val r = size * 0.08f
+            arcRect.set(size * 0.22f, size * 0.18f, size * 0.42f, size * 0.82f)
+            canvas.drawRoundRect(arcRect, r, r, fillPaint)
+            arcRect.set(size * 0.58f, size * 0.18f, size * 0.78f, size * 0.82f)
+            canvas.drawRoundRect(arcRect, r, r, fillPaint)
         }
 
         private fun drawSun(canvas: Canvas, cx: Float, cy: Float, size: Float) {

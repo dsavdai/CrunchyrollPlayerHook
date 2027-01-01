@@ -6,6 +6,7 @@ import kotlin.math.roundToInt
 enum class GestureMode {
     IDLE,
     PENDING,
+    DOUBLE_TAP,
     SEEK,
     BRIGHTNESS,
     VOLUME,
@@ -30,6 +31,7 @@ data class VolumeResult(
  */
 object GestureLogic {
 
+    const val DOUBLE_TAP_TIMEOUT_MS = 260L
     const val LONG_PRESS_DELAY_MS = 380L
     const val LONG_PRESS_MULTIPLIER = 2.0f
 
@@ -50,6 +52,26 @@ object GestureLogic {
     private const val EDGE_TOP_DP = 24f
     private const val EDGE_BOTTOM_DP = 28f
     private const val EDGE_SIDE_DP = 18f
+
+    /**
+     * Checks whether a second tap qualifies as a global double-tap (pause/resume) based on
+     * elapsed time since the previous tap-up and spatial distance within [maxSlopPx].
+     */
+    fun isDoubleTap(
+        firstX: Float,
+        firstY: Float,
+        firstUpTimeMs: Long,
+        secondX: Float,
+        secondY: Float,
+        secondDownTimeMs: Long,
+        maxSlopPx: Float,
+    ): Boolean {
+        val dt = secondDownTimeMs - firstUpTimeMs
+        if (dt !in 0L..DOUBLE_TAP_TIMEOUT_MS) return false
+        val dx = secondX - firstX
+        val dy = secondY - firstY
+        return (dx * dx + dy * dy) <= (maxSlopPx * maxSlopPx)
+    }
 
     /**
      * Excludes screen edges where Android system gestures (status bar pull, nav bar home swipe,

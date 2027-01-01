@@ -35,6 +35,9 @@ internal object PlayerBridge {
         val seekTo: Method?,
         val isPlaying: Method?,
         val getPlayWhenReady: Method?,
+        val play: Method?,
+        val pause: Method?,
+        val setPlayWhenReady: Method?,
         val getApplicationLooper: Method?,
     )
 
@@ -162,6 +165,56 @@ internal object PlayerBridge {
             return true
         }
         return action()
+    }
+
+    /**
+     * Toggles play/pause on the active player instance.
+     * Returns the new playing state (`true` = playing, `false` = paused), or `null` if unavailable.
+     */
+    fun togglePlayPause(player: Any?): Boolean? {
+        if (player == null) return null
+        val accessors = resolveAccessors(player.javaClass)
+        val currentlyPlaying = readPlayWhenReadyOrPlaying(player, accessors) ?: return null
+        val nextPlaying = !currentlyPlaying
+
+        val apply: () -> Boolean = {
+            applyPlayStateDirect(player, accessors, nextPlaying)
+        }
+
+        val looper = getApplicationLooper(player, accessors)
+        if (looper != null && Looper.myLooper() != looper) {
+            Handler(looper).post { apply() }
+            return nextPlaying
+        }
+        return if (apply()) nextPlaying else null
+    }
+
+    private fun readPlayWhenReadyOrPlaying(player: Any, accessors: PlayerAccessors): Boolean? {
+        accessors.getPlayWhenReady?.let { m ->
+            val v = runCatching { m.invoke(player) as? Boolean }.getOrNull()
+            if (v != null) return v
+        }
+        accessors.isPlaying?.let { m ->
+            val v = runCatching { m.invoke(player) as? Boolean }.getOrNull()
+            if (v != null) return v
+        }
+        return null
+    }
+
+    private fun applyPlayStateDirect(player: Any, accessors: PlayerAccessors, play: Boolean): Boolean {
+        val primary = if (play) accessors.play else accessors.pause
+        if (primary != null) {
+            val ok = runCatching {
+                primary.invoke(player)
+                true
+            }.onFailure { LogUtil.w("${primary.name}() failed", it) }.getOrDefault(false)
+            if (ok) return true
+        }
+        val setter = accessors.setPlayWhenReady ?: return false
+        return runCatching {
+            setter.invoke(player, play)
+            true
+        }.onFailure { LogUtil.w("setPlayWhenReady($play) failed", it) }.getOrDefault(false)
     }
 
     fun getCurrentPosition(player: Any?): Long? {
@@ -355,7 +408,16 @@ internal object PlayerBridge {
                 ?: findDeclaredMethodInHierarchy(target, "seekTo", Long::class.javaPrimitiveType!!)
                     ?.apply { isAccessible = true }
             val isPlaying = findPublicMethod(target, "isPlaying")
+                ?: findDeclaredMethodInHierarchy(target, "isPlaying")?.apply { isAccessible = true }
             val getPlayWhenReady = findPublicMethod(target, "getPlayWhenReady")
+                ?: findDeclaredMethodInHierarchy(target, "getPlayWhenReady")?.apply { isAccessible = true }
+            val play = findPublicMethod(target, "play")
+                ?: findDeclaredMethodInHierarchy(target, "play")?.apply { isAccessible = true }
+            val pause = findPublicMethod(target, "pause")
+                ?: findDeclaredMethodInHierarchy(target, "pause")?.apply { isAccessible = true }
+            val setPlayWhenReady = findPublicMethod(target, "setPlayWhenReady", Boolean::class.javaPrimitiveType!!)
+                ?: findDeclaredMethodInHierarchy(target, "setPlayWhenReady", Boolean::class.javaPrimitiveType!!)
+                    ?.apply { isAccessible = true }
             val getLooper = findPublicMethod(target, "getApplicationLooper")
                 ?: findDeclaredMethodInHierarchy(target, "getApplicationLooper")?.apply { isAccessible = true }
 
@@ -370,6 +432,9 @@ internal object PlayerBridge {
                 seekTo = seekTo,
                 isPlaying = isPlaying,
                 getPlayWhenReady = getPlayWhenReady,
+                play = play,
+                pause = pause,
+                setPlayWhenReady = setPlayWhenReady,
                 getApplicationLooper = getLooper,
             )
         }

@@ -232,11 +232,13 @@ internal object PlayerGestureController {
         private val viewRef = WeakReference(playerView)
         var activityRef = WeakReference(activity)
         private val hud = PlayerHudOverlay(playerView)
-        private val touchSlop = ViewConfiguration.get(playerView.context).scaledTouchSlop.toFloat()
+        private val viewConfig = ViewConfiguration.get(playerView.context)
+        private val touchSlop = viewConfig.scaledTouchSlop.toFloat()
         private val density = playerView.resources.displayMetrics.density.coerceAtLeast(1f)
+        private val doubleTapSlopPx = maxOf(viewConfig.scaledDoubleTapSlop.toFloat(), 120f * density)
 
         private var mode = GestureMode.IDLE
-        private var isDispatchingCancel = false
+        private var isPassingSyntheticEvent = false
 
         private var downX = 0f
         private var downY = 0f
@@ -244,6 +246,12 @@ internal object PlayerGestureController {
         private var gestureAnchorY = 0f
         private var lastX = 0f
         private var lastY = 0f
+
+        // Global double-tap pause/resume & deferred single-tap confirmation state
+        private var hasPendingSingleTap = false
+        private var pendingTapX = 0f
+        private var pendingTapY = 0f
+        private var pendingTapUpTimeMs = 0L
 
         // Brightness state
         private var startBrightness = 0.5f
@@ -266,6 +274,14 @@ internal object PlayerGestureController {
         private var longPressAnchorX = 0f
         private var hasSlidDuringLongPress = false
 
+        private val singleTapConfirmRunnable = Runnable {
+            if (!hasPendingSingleTap) return@Runnable
+            hasPendingSingleTap = false
+            val view = viewRef.get() ?: return@Runnable
+            if (!view.isAttachedToWindow) return@Runnable
+            dispatchSyntheticSingleTap(view, pendingTapX, pendingTapY)
+        }
+
         private val longPressRunnable = Runnable {
             val view = viewRef.get() ?: return@Runnable
             val act = activityRef.get() ?: return@Runnable
@@ -284,14 +300,13 @@ internal object PlayerGestureController {
             longPressAnchorX = lastX
             hasSlidDuringLongPress = false
 
-            dispatchSyntheticCancel(view)
             runCatching { view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
             PlayerBridge.setPlaybackSpeed(player, currentTempSpeed, isTemporary = true)
             hud.showLongPressSpeed(currentTempSpeed, baseSpeedBeforeLongPress, hasSlid = false)
         }
 
         fun onDispatchTouchEvent(ev: MotionEvent): Boolean {
-            if (isDispatchingCancel) return false
+            if (isPassingSyntheticEvent) return false
             val view = viewRef.get() ?: return false
             val act = activityRef.get() ?: return false
 
@@ -309,18 +324,47 @@ internal object PlayerGestureController {
                         GestureLogic.isInEdgeExclusionZone(ev.x, ev.y, view.width, view.height, density) ||
                         isTouchOnInteractiveControl(view, ev.x, ev.y)
                     ) {
+                        cancelPendingSingleTap()
                         mode = GestureMode.IGNORED
                         return false
                     }
 
+                    // Global double-tap anywhere on open canvas -> toggle Play/Pause
+                    // and block Crunchyroll's built-in left/right double-tap seek completely.
+                    if (hasPendingSingleTap &&
+                        GestureLogic.isDoubleTap(
+                            firstX = pendingTapX,
+                            firstY = pendingTapY,
+                            firstUpTimeMs = pendingTapUpTimeMs,
+                            secondX = ev.x,
+                            secondY = ev.y,
+                            secondDownTimeMs = ev.eventTime,
+                            maxSlopPx = doubleTapSlopPx,
+                        )
+                    ) {
+                        cancelPendingSingleTap()
+                        mode = GestureMode.DOUBLE_TAP
+                        val player = PlayerBridge.resolvePlayer(view, act)
+                        val isNowPlaying = PlayerBridge.togglePlayPause(player)
+                        if (isNowPlaying != null) {
+                            runCatching { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+                            hud.showPlayPause(isNowPlaying)
+                            hud.hideDelayed(550L)
+                        }
+                        return true
+                    }
+
+                    // Any second tap outside double-tap threshold cancels the earlier pending tap.
+                    cancelPendingSingleTap()
                     mode = GestureMode.PENDING
                     prepareBrightnessAndVolumeState(act)
                     mainHandler.postDelayed(longPressRunnable, GestureLogic.LONG_PRESS_DELAY_MS)
-                    return false
+                    // Consume open-canvas ACTION_DOWN so Crunchyroll never sees Tap 1 before we
+                    // confirm it is a single-tap (prevents native double-tap seek and control flicker).
+                    return true
                 }
 
                 MotionEvent.ACTION_POINTER_DOWN -> {
-                    // Multi-touch (e.g. pinch zoom): cleanly abort our gesture.
                     cancelActiveGesture(restoreSpeed = true)
                     mode = GestureMode.IGNORED
                     return false
@@ -332,6 +376,9 @@ internal object PlayerGestureController {
                     if (mode == GestureMode.IDLE || mode == GestureMode.IGNORED) {
                         return false
                     }
+                    if (mode == GestureMode.DOUBLE_TAP) {
+                        return true
+                    }
 
                     val dx = ev.x - downX
                     val dy = ev.y - downY
@@ -341,7 +388,7 @@ internal object PlayerGestureController {
                             mainHandler.removeCallbacks(longPressRunnable)
                             val next = GestureLogic.classifyDrag(downX, dx, dy, view.width, touchSlop)
                             if (next == GestureMode.PENDING) {
-                                return false
+                                return true
                             }
                             if (next == GestureMode.SEEK) {
                                 val player = PlayerBridge.resolvePlayer(view, act)
@@ -349,7 +396,7 @@ internal object PlayerGestureController {
                                 val dur = PlayerBridge.getDuration(player)
                                 if (player == null || pos == null || dur == null || dur <= 0L) {
                                     mode = GestureMode.IGNORED
-                                    return false
+                                    return true
                                 }
                                 seekStartPosMs = pos
                                 seekDurationMs = dur
@@ -358,9 +405,8 @@ internal object PlayerGestureController {
                             gestureAnchorX = ev.x
                             gestureAnchorY = ev.y
                             mode = next
-                            dispatchSyntheticCancel(view)
                         } else {
-                            return false
+                            return true
                         }
                     }
 
@@ -391,6 +437,19 @@ internal object PlayerGestureController {
                     mode = GestureMode.IDLE
 
                     return when (previousMode) {
+                        GestureMode.PENDING -> {
+                            // Defer forwarding single-tap until double-tap window expires.
+                            hasPendingSingleTap = true
+                            pendingTapX = downX
+                            pendingTapY = downY
+                            pendingTapUpTimeMs = ev.eventTime
+                            mainHandler.postDelayed(
+                                singleTapConfirmRunnable,
+                                GestureLogic.DOUBLE_TAP_TIMEOUT_MS
+                            )
+                            true
+                        }
+                        GestureMode.DOUBLE_TAP -> true
                         GestureMode.LONG_PRESS_SPEED -> {
                             val player = PlayerBridge.resolvePlayer(view, act)
                             PlayerBridge.restoreSpeedAfterTempBoost(player, baseSpeedBeforeLongPress)
@@ -414,7 +473,9 @@ internal object PlayerGestureController {
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
-                    val wasConsuming = mode == GestureMode.LONG_PRESS_SPEED ||
+                    val wasConsuming = mode == GestureMode.PENDING ||
+                        mode == GestureMode.DOUBLE_TAP ||
+                        mode == GestureMode.LONG_PRESS_SPEED ||
                         mode == GestureMode.SEEK ||
                         mode == GestureMode.BRIGHTNESS ||
                         mode == GestureMode.VOLUME
@@ -427,6 +488,7 @@ internal object PlayerGestureController {
 
         fun cancelActiveGesture(restoreSpeed: Boolean) {
             mainHandler.removeCallbacks(longPressRunnable)
+            cancelPendingSingleTap()
             val prev = mode
             mode = GestureMode.IDLE
             if (restoreSpeed && prev == GestureMode.LONG_PRESS_SPEED) {
@@ -434,6 +496,28 @@ internal object PlayerGestureController {
                 PlayerBridge.restoreSpeedAfterTempBoost(player, baseSpeedBeforeLongPress)
             }
             hud.hideImmediate()
+        }
+
+        private fun cancelPendingSingleTap() {
+            hasPendingSingleTap = false
+            mainHandler.removeCallbacks(singleTapConfirmRunnable)
+        }
+
+        private fun dispatchSyntheticSingleTap(view: ViewGroup, x: Float, y: Float) {
+            val downTime = SystemClock.uptimeMillis()
+            val downEv = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
+            val upEv = MotionEvent.obtain(downTime, downTime + 15L, MotionEvent.ACTION_UP, x, y, 0)
+            isPassingSyntheticEvent = true
+            try {
+                view.dispatchTouchEvent(downEv)
+                view.dispatchTouchEvent(upEv)
+            } catch (_: Throwable) {
+                // Ignore if host view throws on synthetic tap.
+            } finally {
+                isPassingSyntheticEvent = false
+                downEv.recycle()
+                upEv.recycle()
+            }
         }
 
         private fun handleLongPressSlide(view: ViewGroup, act: Activity, currentX: Float) {
@@ -544,20 +628,6 @@ internal object PlayerGestureController {
             }.getOrDefault(0.5f)
         }
 
-        private fun dispatchSyntheticCancel(view: ViewGroup) {
-            val now = SystemClock.uptimeMillis()
-            val cancelEvent = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
-            isDispatchingCancel = true
-            try {
-                view.dispatchTouchEvent(cancelEvent)
-            } catch (_: Throwable) {
-                // Ignore if host view throws on synthetic cancel.
-            } finally {
-                isDispatchingCancel = false
-                cancelEvent.recycle()
-            }
-        }
-
         /**
          * Returns true if the touch lands on a visible interactive control (button, seekbar,
          * skip intro chip, scrollable settings list, etc.) rather than the open video canvas.
@@ -623,12 +693,12 @@ internal object PlayerGestureController {
                 return true
             }
 
-            // Treat visible small/medium clickable views (e.g., Play/Pause, Rewind, Forward,
-            // Settings, Cast, Close, Skip chips) as interactive, while ignoring full-screen
-            // tap-to-toggle-controls background scrims.
-            val isFullScreenOverlay = rootW > 0 && rootH > 0 &&
-                view.width >= rootW * 0.72f && view.height >= rootH * 0.72f
-            if (view.isClickable && !isFullScreenOverlay) {
+            // Treat compact clickable views (Play/Pause, Rewind, Forward, Settings, Cast, Close,
+            // Skip chips, etc.) as interactive buttons, while NOT letting full-screen tap scrims
+            // or tall left/right double-tap skip zones bypass our global gestures.
+            val isLargeCanvasOverlay = rootW > 0 && rootH > 0 &&
+                view.height >= rootH * 0.60f && view.width >= rootW * 0.25f
+            if (view.isClickable && !isLargeCanvasOverlay) {
                 return true
             }
             return false
