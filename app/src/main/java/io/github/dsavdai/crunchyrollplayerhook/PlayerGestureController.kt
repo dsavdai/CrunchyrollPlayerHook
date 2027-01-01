@@ -345,7 +345,7 @@ internal object PlayerGestureController {
                         cancelPendingSingleTap()
                         mode = GestureMode.DOUBLE_TAP
                         val player = PlayerBridge.resolvePlayer(view, act)
-                        val isNowPlaying = PlayerBridge.togglePlayPause(player)
+                        val isNowPlaying = PlayerBridge.togglePlayPause(player, view, act)
                         if (isNowPlaying != null) {
                             runCatching { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
                             hud.showPlayPause(isNowPlaying)
@@ -693,12 +693,24 @@ internal object PlayerGestureController {
                 return true
             }
 
-            // Treat compact clickable views (Play/Pause, Rewind, Forward, Settings, Cast, Close,
-            // Skip chips, etc.) as interactive buttons, while NOT letting full-screen tap scrims
-            // or tall left/right double-tap skip zones bypass our global gestures.
-            val isLargeCanvasOverlay = rootW > 0 && rootH > 0 &&
-                view.height >= rootH * 0.60f && view.width >= rootW * 0.25f
-            if (view.isClickable && !isLargeCanvasOverlay) {
+            // For ViewGroup containers (e.g. PlayerControls, center overlay wrapper, gradient bars),
+            // only treat compact button-sized containers (<= 180dp x 72dp, such as skip pills or
+            // icon wrappers) as interactive widgets. Larger containers must recurse into children
+            // so empty space remains responsive to global double-tap resume even while paused.
+            if (view is ViewGroup) {
+                val maxBtnW = 180f * density
+                val maxBtnH = 72f * density
+                if (view.isClickable && view.width in 1..maxBtnW.toInt() && view.height in 1..maxBtnH.toInt()) {
+                    return true
+                }
+                return false
+            }
+
+            // Leaf clickable views (ImageView icons, TextView chips, etc.) are interactive unless
+            // they are large background scrims or tall left/right tap zones.
+            val isLargeCanvasScrim = rootW > 0 && rootH > 0 &&
+                view.height >= rootH * 0.45f && view.width >= rootW * 0.25f
+            if (view.isClickable && !isLargeCanvasScrim) {
                 return true
             }
             return false

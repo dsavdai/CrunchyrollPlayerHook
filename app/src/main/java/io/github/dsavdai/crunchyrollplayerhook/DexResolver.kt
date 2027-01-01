@@ -14,16 +14,18 @@ internal data class ResolvedTargets(
     val internalPlayerViewClass: String?,
     val composeAnnotatedStringClass: String?,
     val composeParagraphIntrinsicsClass: String?,
+    val setPlayWhenReadyMethod: String?,
+    val getPlayWhenReadyMethod: String?,
 )
 
 /**
- * Resolves R8-obfuscated Crunchyroll classes using DexKit 2.x bytecode fingerprints
+ * Resolves R8-obfuscated Crunchyroll classes and methods using DexKit 2.x bytecode fingerprints
  * and caches results per installed APK version so subsequent launches skip DEX scanning.
  */
 internal object DexResolver {
 
-    private const val CACHE_FILE_NAME = "cr_player_hook_dex_v2.properties"
-    private const val CACHE_SCHEMA = "2"
+    private const val CACHE_FILE_NAME = "cr_player_hook_dex_v3.properties"
+    private const val CACHE_SCHEMA = "3"
     private const val FALLBACK_PLAYER_VIEW_CLASS =
         "com.crunchyroll.player.presentation.playerview.InternalPlayerViewLayout"
     private const val FALLBACK_COMPOSE_ANNOTATED_STRING =
@@ -86,6 +88,8 @@ internal object DexResolver {
             internalPlayerViewClass = FALLBACK_PLAYER_VIEW_CLASS,
             composeAnnotatedStringClass = FALLBACK_COMPOSE_ANNOTATED_STRING,
             composeParagraphIntrinsicsClass = FALLBACK_COMPOSE_PARAGRAPH_INTRINSICS,
+            setPlayWhenReadyMethod = null,
+            getPlayWhenReadyMethod = null,
         )
     }
 
@@ -108,6 +112,8 @@ internal object DexResolver {
                 ?: FALLBACK_COMPOSE_ANNOTATED_STRING
             val paragraphIntrinsicsClass = findComposeParagraphIntrinsicsClass(dex)
                 ?: FALLBACK_COMPOSE_PARAGRAPH_INTRINSICS
+            val setPlayWhenReadyMethod = findSetPlayWhenReadyMethodName(dex)
+            val getPlayWhenReadyMethod = findGetPlayWhenReadyMethodName(dex)
 
             ResolvedTargets(
                 playbackSpeedConfigClass = speedConfigClass,
@@ -115,6 +121,8 @@ internal object DexResolver {
                 internalPlayerViewClass = playerViewClass,
                 composeAnnotatedStringClass = annotatedStringClass,
                 composeParagraphIntrinsicsClass = paragraphIntrinsicsClass,
+                setPlayWhenReadyMethod = setPlayWhenReadyMethod,
+                getPlayWhenReadyMethod = getPlayWhenReadyMethod,
             )
         }
     }
@@ -176,6 +184,68 @@ internal object DexResolver {
                 }
             }.firstOrNull()?.declaredClassName
         }.onFailure { LogUtil.w("findInternalPlayerViewClass failed", it) }.getOrNull()
+    }
+
+    /**
+     * Resolves R8-obfuscated Player.setPlayWhenReady(boolean) directly from BasePlayer.pause(),
+     * whose body is a single call `setPlayWhenReady(false)`.
+     */
+    private fun findSetPlayWhenReadyMethodName(dex: DexKitBridge): String? {
+        return runCatching {
+            val pauseMethods = dex.findMethod {
+                matcher {
+                    name = "pause"
+                    returnType = "void"
+                    paramTypes()
+                    invokeMethods {
+                        add {
+                            returnType = "void"
+                            paramTypes("boolean")
+                        }
+                    }
+                }
+            }
+            val preferred = pauseMethods.firstOrNull {
+                it.declaredClassName.contains("media3", ignoreCase = true) ||
+                    it.declaredClassName.contains("exoplayer", ignoreCase = true)
+            } ?: pauseMethods.firstOrNull { it.invokes.size <= 3 }
+
+            preferred?.invokes?.firstOrNull { inv ->
+                inv.returnTypeName == "void" && inv.paramTypeNames == listOf("boolean")
+            }?.name
+        }.onFailure { LogUtil.w("findSetPlayWhenReadyMethodName failed", it) }.getOrNull()
+    }
+
+    /**
+     * Resolves R8-obfuscated Player.getPlayWhenReady() directly from BasePlayer.isPlaying(),
+     * whose only zero-arg boolean invocation is `getPlayWhenReady()`.
+     */
+    private fun findGetPlayWhenReadyMethodName(dex: DexKitBridge): String? {
+        return runCatching {
+            val isPlayingMethods = dex.findMethod {
+                matcher {
+                    name = "isPlaying"
+                    returnType = "boolean"
+                    paramTypes()
+                    invokeMethods {
+                        add {
+                            returnType = "boolean"
+                            paramTypes()
+                        }
+                    }
+                }
+            }
+            val preferred = isPlayingMethods.firstOrNull {
+                it.declaredClassName.contains("media3", ignoreCase = true) ||
+                    it.declaredClassName.contains("exoplayer", ignoreCase = true)
+            } ?: isPlayingMethods.firstOrNull { it.invokes.size in 1..4 }
+
+            preferred?.invokes?.firstOrNull { inv ->
+                inv.returnTypeName == "boolean" &&
+                    inv.paramTypeNames.isEmpty() &&
+                    inv.name != "isPlaying"
+            }?.name
+        }.onFailure { LogUtil.w("findGetPlayWhenReadyMethodName failed", it) }.getOrNull()
     }
 
     /**
@@ -248,6 +318,8 @@ internal object DexResolver {
                 ?: FALLBACK_COMPOSE_ANNOTATED_STRING
             val paragraphIntrinsics = props.getProperty("composeParagraphIntrinsics")?.takeIf { it.isNotBlank() }
                 ?: FALLBACK_COMPOSE_PARAGRAPH_INTRINSICS
+            val setPlayWhenReady = props.getProperty("setPlayWhenReady")?.takeIf { it.isNotBlank() }
+            val getPlayWhenReady = props.getProperty("getPlayWhenReady")?.takeIf { it.isNotBlank() }
 
             ResolvedTargets(
                 playbackSpeedConfigClass = speedConfig,
@@ -255,6 +327,8 @@ internal object DexResolver {
                 internalPlayerViewClass = playerView,
                 composeAnnotatedStringClass = annotatedString,
                 composeParagraphIntrinsicsClass = paragraphIntrinsics,
+                setPlayWhenReadyMethod = setPlayWhenReady,
+                getPlayWhenReadyMethod = getPlayWhenReady,
             )
         }.getOrNull()
     }
@@ -269,8 +343,10 @@ internal object DexResolver {
                 setProperty("playerView", targets.internalPlayerViewClass.orEmpty())
                 setProperty("composeAnnotatedString", targets.composeAnnotatedStringClass.orEmpty())
                 setProperty("composeParagraphIntrinsics", targets.composeParagraphIntrinsicsClass.orEmpty())
+                setProperty("setPlayWhenReady", targets.setPlayWhenReadyMethod.orEmpty())
+                setProperty("getPlayWhenReady", targets.getPlayWhenReadyMethod.orEmpty())
             }
-            FileOutputStream(file).use { props.store(it, "CrunchyrollPlayerHook DexKit Cache v2") }
+            FileOutputStream(file).use { props.store(it, "CrunchyrollPlayerHook DexKit Cache v3") }
         }.onFailure { LogUtil.w("Failed to persist DexKit cache", it) }
     }
 

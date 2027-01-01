@@ -26,6 +26,7 @@ class MainHook : IXposedHookLoadPackage {
         runCatching {
             OnlineTranslator.init(appInfo)
             val targets = DexResolver.resolve(appInfo, lpparam.classLoader)
+            PlayerBridge.configure(targets)
             LocalizationHook.install(lpparam.classLoader, targets)
             SpeedHook.install(lpparam.classLoader, targets)
             PlayerGestureController.install(lpparam.classLoader, targets)

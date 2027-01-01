@@ -1,8 +1,12 @@
 package io.github.dsavdai.crunchyrollplayerhook
 
 import android.app.Activity
+import android.content.Context
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import de.robv.android.xposed.XC_MethodHook
@@ -20,7 +24,8 @@ import kotlin.math.abs
 /**
  * Thread-safe, R8-resilient bridge for interacting with Crunchyroll's Media3 / ExoPlayer instance.
  * Supports reading/setting playback speed (via setPlaybackSpeed or PlaybackParameters fallback),
- * tracking the user's base speed across native menu changes, and seeking.
+ * tracking the user's base speed across native menu changes, toggling play/pause across R8 builds,
+ * and seeking.
  */
 internal object PlayerBridge {
 
@@ -46,6 +51,12 @@ internal object PlayerBridge {
     private val speedListeners = CopyOnWriteArrayList<(Float) -> Unit>()
 
     @Volatile
+    private var resolvedSetPlayWhenReadyName: String? = null
+
+    @Volatile
+    private var resolvedGetPlayWhenReadyName: String? = null
+
+    @Volatile
     private var lastCapturedPlayer: WeakReference<Any> = WeakReference(null)
 
     @Volatile
@@ -56,6 +67,16 @@ internal object PlayerBridge {
 
     @Volatile
     private var isTemporaryBoostActive: Boolean = false
+
+    fun configure(targets: ResolvedTargets) {
+        resolvedSetPlayWhenReadyName = targets.setPlayWhenReadyMethod
+        resolvedGetPlayWhenReadyName = targets.getPlayWhenReadyMethod
+        accessorCache.clear()
+        LogUtil.i(
+            "PlayerBridge configured: setPlayWhenReady=${targets.setPlayWhenReadyMethod}, " +
+                "getPlayWhenReady=${targets.getPlayWhenReadyMethod}"
+        )
+    }
 
     fun addSpeedChangeListener(listener: (Float) -> Unit) {
         speedListeners.addIfAbsent(listener)
@@ -168,25 +189,48 @@ internal object PlayerBridge {
     }
 
     /**
-     * Toggles play/pause on the active player instance.
-     * Returns the new playing state (`true` = playing, `false` = paused), or `null` if unavailable.
+     * Toggles play/pause on the active player instance using:
+     * 1. DexKit-resolved / Media3 `setPlayWhenReady(boolean)` & `play()`/`pause()` on ExoPlayer.
+     * 2. Fallback: Crunchyroll's native Play/Pause button `performClick()`.
+     * 3. Fallback: `AudioManager.dispatchMediaKeyEvent(KEYCODE_MEDIA_PLAY / PAUSE)`.
+     *
+     * Returns the new playing state (`true` = playing, `false` = paused), or `null` if all tiers failed.
      */
-    fun togglePlayPause(player: Any?): Boolean? {
-        if (player == null) return null
-        val accessors = resolveAccessors(player.javaClass)
-        val currentlyPlaying = readPlayWhenReadyOrPlaying(player, accessors) ?: return null
-        val nextPlaying = !currentlyPlaying
-
-        val apply: () -> Boolean = {
-            applyPlayStateDirect(player, accessors, nextPlaying)
+    fun togglePlayPause(player: Any?, playerView: ViewGroup? = null, activity: Activity? = null): Boolean? {
+        if (player != null) {
+            val accessors = resolveAccessors(player.javaClass)
+            val currentlyPlaying = readPlayWhenReadyOrPlaying(player, accessors)
+            if (currentlyPlaying != null) {
+                val nextPlaying = !currentlyPlaying
+                val looper = getApplicationLooper(player, accessors)
+                val applied = if (looper != null && Looper.myLooper() != looper) {
+                    val hasCallable = accessors.setPlayWhenReady != null ||
+                        (if (nextPlaying) accessors.play != null else accessors.pause != null)
+                    if (hasCallable) {
+                        Handler(looper).post { applyPlayStateDirect(player, accessors, nextPlaying) }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    applyPlayStateDirect(player, accessors, nextPlaying)
+                }
+                if (applied) {
+                    return nextPlaying
+                }
+                // Direct ExoPlayer call unavailable (e.g. heavily obfuscated): try native button or media key.
+                if (clickNativePlayPauseButton(playerView) || dispatchMediaPlayPause(activity, nextPlaying)) {
+                    return nextPlaying
+                }
+                return null
+            }
         }
 
-        val looper = getApplicationLooper(player, accessors)
-        if (looper != null && Looper.myLooper() != looper) {
-            Handler(looper).post { apply() }
-            return nextPlaying
+        // Last resort when player state couldn't be read directly.
+        if (clickNativePlayPauseButton(playerView)) {
+            return null
         }
-        return if (apply()) nextPlaying else null
+        return null
     }
 
     private fun readPlayWhenReadyOrPlaying(player: Any, accessors: PlayerAccessors): Boolean? {
@@ -202,19 +246,87 @@ internal object PlayerBridge {
     }
 
     private fun applyPlayStateDirect(player: Any, accessors: PlayerAccessors, play: Boolean): Boolean {
-        val primary = if (play) accessors.play else accessors.pause
-        if (primary != null) {
+        // Prefer setPlayWhenReady(boolean) (resolved via DexKit from BasePlayer.pause())
+        // because R8 often strips/renames play() while keeping pause().
+        accessors.setPlayWhenReady?.let { setter ->
             val ok = runCatching {
-                primary.invoke(player)
+                setter.invoke(player, play)
                 true
-            }.onFailure { LogUtil.w("${primary.name}() failed", it) }.getOrDefault(false)
+            }.onFailure { LogUtil.w("${setter.name}($play) failed", it) }.getOrDefault(false)
             if (ok) return true
         }
-        val setter = accessors.setPlayWhenReady ?: return false
+        val direct = if (play) accessors.play else accessors.pause
+        if (direct != null) {
+            return runCatching {
+                direct.invoke(player)
+                true
+            }.onFailure { LogUtil.w("${direct.name}() failed", it) }.getOrDefault(false)
+        }
+        return false
+    }
+
+    private fun clickNativePlayPauseButton(root: ViewGroup?): Boolean {
+        if (root == null) return false
+        val btn = findNativePlayPauseButton(root, depth = 0) ?: return false
         return runCatching {
-            setter.invoke(player, play)
+            val clicked = btn.performClick()
+            if (clicked) LogUtil.i("Toggled playback via native button ${btn.javaClass.simpleName}")
+            clicked
+        }.getOrDefault(false)
+    }
+
+    private fun findNativePlayPauseButton(group: ViewGroup, depth: Int): View? {
+        if (depth > 14) return null
+        for (i in 0 until group.childCount) {
+            val child = group.getChildAt(i) ?: continue
+            if (isLikelyNativePlayPauseButton(child)) {
+                return child
+            }
+            if (child is ViewGroup) {
+                findNativePlayPauseButton(child, depth + 1)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun isLikelyNativePlayPauseButton(view: View): Boolean {
+        if (!view.isEnabled || !view.hasOnClickListeners()) return false
+        val desc = view.contentDescription?.toString()?.trim()?.lowercase()
+        if (desc == "play" || desc == "pause" || desc == "play / pause" ||
+            desc == "play/pause" || desc == "播放" || desc == "暂停"
+        ) {
+            return true
+        }
+        if (view.id != View.NO_ID) {
+            val entryName = runCatching { view.resources.getResourceEntryName(view.id) }
+                .getOrNull()?.lowercase()
+            if (entryName != null && (
+                    entryName == "exo_play_pause" ||
+                    entryName == "exo_play" ||
+                    entryName == "exo_pause" ||
+                    entryName.contains("play_pause") ||
+                    entryName.contains("playpause") ||
+                    entryName == "play_button" ||
+                    entryName == "pause_button"
+                )
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun dispatchMediaPlayPause(activity: Activity?, play: Boolean): Boolean {
+        if (activity == null) return false
+        return runCatching {
+            val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+            val keyCode = if (play) KeyEvent.KEYCODE_MEDIA_PLAY else KeyEvent.KEYCODE_MEDIA_PAUSE
+            val now = SystemClock.uptimeMillis()
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, keyCode, 0))
+            LogUtil.i("Toggled playback via AudioManager media key=$keyCode")
             true
-        }.onFailure { LogUtil.w("setPlayWhenReady($play) failed", it) }.getOrDefault(false)
+        }.getOrDefault(false)
     }
 
     fun getCurrentPosition(player: Any?): Long? {
@@ -407,19 +519,41 @@ internal object PlayerBridge {
             val seekTo = findPublicMethod(target, "seekTo", Long::class.javaPrimitiveType!!)
                 ?: findDeclaredMethodInHierarchy(target, "seekTo", Long::class.javaPrimitiveType!!)
                     ?.apply { isAccessible = true }
-            val isPlaying = findPublicMethod(target, "isPlaying")
-                ?: findDeclaredMethodInHierarchy(target, "isPlaying")?.apply { isAccessible = true }
-            val getPlayWhenReady = findPublicMethod(target, "getPlayWhenReady")
-                ?: findDeclaredMethodInHierarchy(target, "getPlayWhenReady")?.apply { isAccessible = true }
-            val play = findPublicMethod(target, "play")
-                ?: findDeclaredMethodInHierarchy(target, "play")?.apply { isAccessible = true }
-            val pause = findPublicMethod(target, "pause")
-                ?: findDeclaredMethodInHierarchy(target, "pause")?.apply { isAccessible = true }
-            val setPlayWhenReady = findPublicMethod(target, "setPlayWhenReady", Boolean::class.javaPrimitiveType!!)
-                ?: findDeclaredMethodInHierarchy(target, "setPlayWhenReady", Boolean::class.javaPrimitiveType!!)
-                    ?.apply { isAccessible = true }
+            val isPlaying = findMethodByNames(
+                target,
+                listOf("isPlaying"),
+                expectedReturnType = Boolean::class.javaPrimitiveType!!
+            )
+            val getPlayWhenReady = findMethodByNames(
+                target,
+                listOfNotNull(resolvedGetPlayWhenReadyName, "getPlayWhenReady") +
+                    if (isPlaying == null) listOf("e2", "p2", "l2", "f2", "i3", "L") else emptyList(),
+                expectedReturnType = Boolean::class.javaPrimitiveType!!
+            )
+            val play = findMethodByNames(
+                target,
+                listOf("play"),
+                expectedReturnType = Void.TYPE
+            )
+            val pause = findMethodByNames(
+                target,
+                listOf("pause"),
+                expectedReturnType = Void.TYPE
+            )
+            val setPlayWhenReady = findMethodByNames(
+                target,
+                listOfNotNull(resolvedSetPlayWhenReadyName, "setPlayWhenReady", "M2", "L2"),
+                Boolean::class.javaPrimitiveType!!,
+                expectedReturnType = Void.TYPE
+            )
             val getLooper = findPublicMethod(target, "getApplicationLooper")
                 ?: findDeclaredMethodInHierarchy(target, "getApplicationLooper")?.apply { isAccessible = true }
+
+            LogUtil.i(
+                "Resolved accessors for ${target.name}: " +
+                    "isPlaying=${isPlaying?.name}, getPlayWhenReady=${getPlayWhenReady?.name}, " +
+                    "play=${play?.name}, pause=${pause?.name}, setPlayWhenReady=${setPlayWhenReady?.name}"
+            )
 
             PlayerAccessors(
                 setPlaybackSpeed = setSpeed,
@@ -438,6 +572,26 @@ internal object PlayerBridge {
                 getApplicationLooper = getLooper,
             )
         }
+    }
+
+    private fun findMethodByNames(
+        target: Class<*>,
+        names: List<String>,
+        vararg params: Class<*>,
+        expectedReturnType: Class<*>? = null,
+    ): Method? {
+        for (name in names.distinct()) {
+            val pub = findPublicMethod(target, name, *params)
+            if (pub != null && (expectedReturnType == null || pub.returnType == expectedReturnType)) {
+                return pub
+            }
+            val decl = findDeclaredMethodInHierarchy(target, name, *params)
+            if (decl != null && (expectedReturnType == null || decl.returnType == expectedReturnType)) {
+                decl.isAccessible = true
+                return decl
+            }
+        }
+        return null
     }
 
     /**

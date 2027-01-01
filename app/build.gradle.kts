@@ -25,8 +25,8 @@ android {
         applicationId = "io.github.dsavdai.crunchyrollplayerhook"
         minSdk = 26
         targetSdk = 34
-        versionCode = 130
-        versionName = "1.3.0"
+        versionCode = 131
+        versionName = "1.3.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
